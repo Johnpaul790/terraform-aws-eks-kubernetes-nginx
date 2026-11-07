@@ -27,7 +27,7 @@ The implementation combines infrastructure automation, private-subnet networking
 flowchart TB
     User["Internet users / browser"]
     Admin["Administrator / kubectl"]
-    API["Amazon EKS Kubernetes API"]
+    API["Amazon EKS Control Plane"]
     Controller["AWS Load Balancer Controller / Helm + IRSA"]
 
     subgraph VPC["AWS VPC - 10.0.0.0/16 | 3 Availability Zones"]
