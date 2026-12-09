@@ -114,6 +114,21 @@
         }
       }
     },
+
+    {
+      "Sid": "RunEKSNodesUsingApprovedLaunchTemplate",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "*",
+      "Condition": {
+        "ArnEquals": {
+          "ec2:LaunchTemplate": "arn:aws:ec2:eu-central-1:627693038717:launch-template/lt-01384ddd580fa58ee"
+        },
+        "StringEquals": {
+          "aws:RequestedRegion": "eu-central-1"
+        }
+      }
+    },
     {
       "Sid": "ManageProjectEKSLogGroup",
       "Effect": "Allow",
