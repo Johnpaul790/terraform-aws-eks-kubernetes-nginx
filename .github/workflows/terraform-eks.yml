@@ -1,0 +1,114 @@
+name: EKS Terraform CI/CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: 'Terraform action (start with plan)'
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+        default: plan
+      admin_cidr:
+        description: 'Your current public IPv4 address with /32 (e.g. 203.0.113.10/32)'
+        required: true
+        type: string
+      confirm_apply:
+        description: 'For apply only, type APPLY'
+        required: false
+        type: string
+
+jobs:
+  validate:
+    name: Format and validate both Terraform roots
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.16.2
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive
+
+      - name: Initialize main configuration (without remote backend)
+        run: terraform init -backend=false -input=false
+
+      - name: Validate main configuration
+        run: terraform validate -no-color
+
+      - name: Initialize bootstrap configuration (without remote backend)
+        run: terraform -chdir=bootstrap init -backend=false -input=false
+
+      - name: Validate bootstrap configuration
+        run: terraform -chdir=bootstrap validate -no-color
+
+  deploy:
+    name: Manual Terraform plan or apply
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: eks-lab
+    concurrency:
+      group: eks-terraform-state
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      TF_IN_AUTOMATION: 'true'
+      EKS_ADMIN_CIDR: ${{ inputs.admin_cidr }}
+      CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.16.2
+
+      - name: Assume AWS deployment role with OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::627693038717:role/GitHubActionsEKSDeployRole
+          aws-region: eu-central-1
+          allowed-account-ids: '627693038717'
+
+      - name: Verify AWS caller identity
+        run: aws sts get-caller-identity
+
+      - name: Initialize Terraform remote backend
+        run: terraform init -input=false
+
+      - name: Terraform plan
+        run: |
+          terraform plan -input=false -lock-timeout=5m \
+            -var="my_public_ip_cidr=$EKS_ADMIN_CIDR" -out=tfplan
+          terraform show -no-color tfplan
+
+      - name: Confirm apply was explicitly requested
+        if: inputs.operation == 'apply'
+        run: |
+          if [ "$CONFIRM_APPLY" != 'APPLY' ]; then
+            echo 'Refusing apply: confirm_apply must be APPLY.' >&2
+            exit 1
+          fi
+
+      - name: Apply exact Terraform plan
+        if: inputs.operation == 'apply'
+        run: terraform apply -input=false tfplan
