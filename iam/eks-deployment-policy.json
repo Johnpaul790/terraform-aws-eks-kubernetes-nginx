@@ -193,6 +193,13 @@
         "arn:aws:iam::627693038717:role/myapp-vpc-cni-pod-identity-role"
       ]
     },
+
+    {
+      "Sid": "ReadWorkerNodeAttachedPolicies",
+      "Effect": "Allow",
+      "Action": "iam:ListAttachedRolePolicies",
+      "Resource": "arn:aws:iam::627693038717:role/myapp-eks-node-role"
+    },
     {
       "Sid": "ManageOnlyProjectEKSIrsaProvider",
       "Effect": "Allow",
