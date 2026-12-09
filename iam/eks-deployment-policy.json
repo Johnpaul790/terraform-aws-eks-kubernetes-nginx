@@ -205,7 +205,8 @@
         "arn:aws:iam::627693038717:role/GitHubActionsEKSDeployRole",
         "arn:aws:iam::627693038717:role/myapp-eks-cluster-service-role",
         "arn:aws:iam::627693038717:role/myapp-eks-node-role",
-        "arn:aws:iam::627693038717:role/myapp-vpc-cni-pod-identity-role"
+        "arn:aws:iam::627693038717:role/myapp-vpc-cni-pod-identity-role",
+        "arn:aws:iam::627693038717:role/aws-service-role/eks-nodegroup.amazonaws.com/AWSServiceRoleForAmazonEKSNodegroup"
       ]
     },
 
