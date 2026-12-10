@@ -1,364 +1,452 @@
+# AWS EKS Infrastructure Automation with Terraform and GitHub Actions
 
-# AWS EKS Infrastructure Automation with Terraform and Kubernetes
+[![EKS Terraform CI/CD](https://github.com/Johnpaul790/terraform-aws-eks-kubernetes-nginx/actions/workflows/terraform-eks.yml/badge.svg?branch=main)](https://github.com/Johnpaul790/terraform-aws-eks-kubernetes-nginx/actions/workflows/terraform-eks.yml)
 
-**Terraform | Amazon EKS | Kubernetes 1.36 | NGINX | AWS Network Load Balancer | Helm | IAM/IRSA**
+**AWS | Terraform | GitHub Actions | OIDC | Amazon EKS | Kubernetes | Helm | EKS Pod Identity | NGINX**
 
 ## Overview
 
-This project demonstrates the end-to-end deployment of a containerized NGINX application on **Amazon Elastic Kubernetes Service (EKS)**. Terraform provisions the AWS networking and Kubernetes infrastructure, while the **AWS Load Balancer Controller** exposes the application through an internet-facing **Network Load Balancer (NLB)** using direct IP targets.
+This project demonstrates a security-conscious DevOps workflow for provisioning AWS infrastructure and deploying a containerized NGINX application on Amazon Elastic Kubernetes Service (EKS). Terraform manages networking, the EKS cluster, managed worker nodes and IAM resources. GitHub Actions validates the Terraform configurations on pushes to `main` and provides an explicitly triggered infrastructure plan/apply workflow using OpenID Connect (OIDC) authentication to AWS.
 
-The implementation combines infrastructure automation, private-subnet networking, Kubernetes workload management, IAM-based controller permissions, and deployment verification. It was built and tested as a cloud engineering lab, with a documented teardown process for managing infrastructure costs.
+The application runs in private subnets and is exposed through an internet-facing AWS Network Load Balancer (NLB) with direct Pod IP targets. The AWS Load Balancer Controller and the VPC CNI use dedicated IAM roles through **EKS Pod Identity**, independently of the GitHub Actions deployment identity.
 
-### Key outcomes
+Infrastructure deployment, Kubernetes administration and application delivery are deliberately separated.
 
-- Provisioned an EKS cluster running **Kubernetes 1.36**, with **three managed EC2 worker nodes** across private subnets.
-- Configured a VPC with **three public and three private subnets across three Availability Zones**, plus a NAT Gateway for outbound connectivity.
-- Restricted the public Kubernetes API endpoint to a trusted administrator IPv4 `/32` CIDR; private endpoint access remained enabled.
-- Installed the **AWS Load Balancer Controller v3.6.2** with Helm and configured AWS permissions using a dedicated IAM role and Kubernetes ServiceAccount (**IRSA**).
-- Deployed **two NGINX replicas**, with readiness/liveness probes and CPU/memory requests and limits.
-- Validated an **active, internet-facing NLB** using **IP target mode**, with both NGINX Pod IPs registered as **healthy targets** in different Availability Zones.
-- Confirmed public HTTP access to the NGINX welcome page through the NLB DNS endpoint.
+## Key outcomes
 
----
+- Provisioned an EKS cluster with Kubernetes `1.36`, a three-node managed node group and a VPC spanning three Availability Zones.
+- Implemented two Terraform roots with separate encrypted S3 state objects and native S3 state locking.
+- Configured GitHub Actions OIDC federation to AWS without storing long-lived AWS access keys in the workflow.
+- Implemented push-triggered Terraform formatting and validation, plus manually controlled infrastructure planning and application.
+- Restricted the public Kubernetes API endpoint to the administrator's IPv4 `/32` and required MFA to assume the Kubernetes administrator IAM role.
+- Configured EKS Pod Identity for the VPC CNI and AWS Load Balancer Controller using dedicated IAM roles with workload-specific trust conditions.
+- Installed AWS Load Balancer Controller `v3.7.1` with Helm and deployed two NGINX `1.30.6` replicas with health probes and resource controls.
+- Verified both NGINX targets as healthy and confirmed external HTTP `200 OK` through the NLB.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    User["Internet users / browser"]
-    Admin["Administrator / kubectl"]
-    API["Amazon EKS Control Plane"]
-    Controller["AWS Load Balancer Controller / Helm + IRSA"]
+    Dev["Developer / Git push"] --> CI["GitHub Actions: format and validate both roots"]
+    Dev --> Manual["Manual workflow dispatch: plan or apply"]
+    Manual --> OIDC["GitHub OIDC / AWS STS"]
+    OIDC --> Deploy["GitHubActionsEKSDeployRole"]
+    Deploy --> TF["Terraform: main root"]
+    TF --> State["Encrypted S3 state / native lockfiles"]
+    TF --> API["Amazon EKS control plane"]
+    TF --> VPC
+    Admin["Local administrator"] --> Boot["Terraform: bootstrap root"]
+    Boot --> State
+    Boot --> Roles["Service roles / EKS access / Pod Identity associations"]
+    Admin --> MFA["MFA / EKSAdminRole"]
+    MFA -->|"Restricted public API"| API
+    API -.-> Nodes
 
-    subgraph VPC["AWS VPC - 10.0.0.0/16 | 3 Availability Zones"]
+    subgraph VPC["AWS VPC: eu-central-1 / three AZs"]
         subgraph Public["Public subnets"]
-            NLB["Internet-facing Network Load Balancer"]
-            NAT["NAT Gateway"]
+            NLB["Internet-facing NLB: TCP 80"]
+            NAT["Single NAT Gateway"]
         end
         subgraph Private["Private subnets"]
-            Nodes["3 EKS managed worker nodes"]
-            Pod1["NGINX Pod 1 - port 80"]
-            Pod2["NGINX Pod 2 - port 80"]
+            Nodes["3 managed EC2 worker nodes"]
+            CNI["VPC CNI / aws-node"]
+            LBC["AWS Load Balancer Controller"]
+            P1["NGINX Pod 1:80"]
+            P2["NGINX Pod 2:80"]
         end
+        Nodes -.-> NAT
+        Nodes -.-> P1
+        Nodes -.-> P2
+        LBC -.->|"Reconciles Service"| NLB
+        NLB -->|"IP target"| P1
+        NLB -->|"IP target"| P2
     end
-
-    User -->|"HTTP / TCP 80"| NLB
-    NLB -->|"IP target / port 80"| Pod1
-    NLB -->|"IP target / port 80"| Pod2
-    Nodes -.->|"runs"| Pod1
-    Nodes -.->|"runs"| Pod2
-    Nodes -.->|"outbound access"| NAT
-    Admin -.->|"trusted public IP"| API
-    API -.->|"schedules workloads"| Nodes
-    Controller -.->|"provisions and manages"| NLB
+    Roles -.->|"EKS Pod Identity"| CNI
+    Roles -.->|"EKS Pod Identity"| LBC
+    Internet["Internet client"] -->|"HTTP :80"| NLB
 ```
 
-### Request flow
+The diagram distinguishes three paths: infrastructure automation through GitHub Actions, administrator access through MFA, and application traffic through the NLB. The NAT Gateway provides outbound connectivity for private resources; it is not on the inbound HTTP traffic path. The controller configures AWS load-balancing resources but does not proxy application requests.
 
-1. A visitor sends an HTTP request to the public NLB hostname on port `80`.
-2. The **AWS Load Balancer Controller** manages the NLB in response to the Kubernetes `Service` definition.
-3. The NLB forwards TCP traffic directly to a **healthy NGINX Pod IP** on port `80`.
-4. NGINX serves the requested content. The Kubernetes Service selects the application Pods using the label `app: nginx`.
-
-The worker nodes and Pods run in private subnets. The NAT Gateway supports **outbound** access from private resources and is not part of the incoming application traffic path. The public NLB is separate from the Kubernetes management API.
-
----
-
-## Technology Stack
+## Technology stack
 
 | Component | Implementation |
-|---|---|
-| Cloud platform | AWS, region `eu-central-1` (Frankfurt) |
-| Infrastructure as Code | Terraform; AWS provider `~> 6.0` |
+| --- | --- |
+| AWS region | `eu-central-1` (Frankfurt) |
+| Terraform | `1.16.2` in GitHub Actions; AWS provider `~> 6.0` |
 | Terraform modules | EKS `21.29.0`, VPC `6.7.3` |
-| Kubernetes | Amazon EKS, Kubernetes `1.36` |
-| Compute | EKS managed node group, three EC2 worker nodes, Amazon Linux 2023 |
-| Networking | VPC, public/private subnets, routes, NAT Gateway |
-| Application | NGINX container image `nginx:1.30.6` |
-| Workload management | Kubernetes Deployment with two replicas and health probes |
-| External access | AWS Network Load Balancer, internet-facing, IP target mode |
-| Controller | AWS Load Balancer Controller `v3.6.2`, installed using Helm |
-| Identity and authorization | IAM policy, IAM role, Kubernetes ServiceAccount, IRSA (`eksctl`) |
-| Verification | Terraform CLI, `kubectl`, AWS CLI, browser and AWS Console |
+| State management | S3, encrypted state, separate root state keys, `use_lockfile = true` |
+| CI/CD | GitHub Actions, manual Terraform plan/apply, OIDC to AWS STS |
+| Kubernetes | Amazon EKS `1.36`, cluster `myapp-eks-cluster` |
+| Compute | Managed node group `dev`, `t3.small`, Amazon Linux 2023 x86_64 |
+| Networking | VPC, six subnets across three AZs, internet gateway, single NAT Gateway |
+| Workload identity | EKS Pod Identity for VPC CNI and AWS Load Balancer Controller |
+| Application delivery | Helm for controller; `kubectl` for NGINX |
+| Application | `nginx:1.30.6`, two replicas |
+| Load balancing | AWS Load Balancer Controller `v3.7.1`; internet-facing NLB, IP targets |
 
-### Infrastructure configuration
-
-| Setting | Value |
-|---|---|
-| EKS cluster | `myapp-eks-cluster` |
-| AWS region | `eu-central-1` |
-| VPC CIDR | `10.0.0.0/16` |
-| Private subnets | `10.0.1.0/24`, `10.0.2.0/24`, `10.0.3.0/24` |
-| Public subnets | `10.0.4.0/24`, `10.0.5.0/24`, `10.0.6.0/24` |
-| Managed node group | `dev`, desired size `3` |
-| Core EKS add-ons | CoreDNS, kube-proxy, VPC CNI, EKS Pod Identity Agent |
-| EKS public API access | Enabled, restricted through `my_public_ip_cidr` |
-| EKS private API access | Enabled by the Terraform EKS module default |
-| NLB listener / target port | TCP `80` / `80` |
-
-The EC2 instance size is controlled by `instance_types` in `eks-cluster.tf` and should be selected with sufficient capacity for the Kubernetes add-ons and controller.
-
-### NGINX workload configuration
-
-| Setting | Value |
-|---|---|
-| Replicas | `2` |
-| Readiness probe | HTTP `GET /` on port `80` |
-| Liveness probe | HTTP `GET /` on port `80` |
-| CPU request / limit per Pod | `25m` / `200m` |
-| Memory request / limit per Pod | `32Mi` / `128Mi` |
-| Service type | `LoadBalancer` |
-| Load balancer class | `service.k8s.aws/nlb` |
-| NLB scheme | `internet-facing` |
-| NLB target type | `ip` |
-
----
-
-## Repository Structure
+## Repository structure
 
 ```text
-terraform-aws-eks-kubernetes-nginx/
-├── eks-cluster.tf
-├── vpc.tf
-├── providers.tf
-├── variable.tf
-├── nginx-config.yaml
-├── terraform.tfvars.example
+.
+├── .github/workflows/
+│   ├── terraform-eks.yml                    # CI and manual infrastructure deployment
+│   └── test-oidc.yml                        # Standalone AWS authentication test
+├── bootstrap/
+│   ├── backend.tf                           # Separate S3 state and AWS provider
+│   ├── service-roles.tf                     # EKS cluster, node and VPC CNI roles
+│   ├── eks-admin-role.tf                    # MFA-protected administrator role
+│   ├── access.tf                            # EKS access entry and policy association
+│   ├── load-balancer-controller.tf          # IAM role, policy and Pod Identity association
+│   ├── aws-load-balancer-controller-policy.json
+│   └── .terraform.lock.hcl
+├── iam/
+│   ├── github-eks-trust.json                 # GitHub OIDC trust policy
+│   ├── eks-deployment-policy.json            # AWS infrastructure deployment permissions
+│   └── terraform-state-policy.json           # Main state and lockfile permissions
+├── backend.tf                               # Main infrastructure S3 backend
+├── eks-cluster.tf                           # EKS cluster, add-ons and node group
+├── vpc.tf                                   # Networking and subnet discovery tags
+├── providers.tf                             # Provider requirements
+├── variable.tf                              # Administrator CIDR input
+├── eks-vpc-network.auto.tfvars               # Non-secret network settings
+├── terraform.tfvars.example                  # Example variable file
+├── nginx-config.yaml                         # Deployment and LoadBalancer Service
 ├── .terraform.lock.hcl
 ├── .gitignore
 ├── pictures/
-│   ├── aws-network-load-balancer.png
-│   ├── nginx-healthy-targets.png
-│   ├── nginx-two-pods.png
-│   └── nginx-welcome.png
 └── README.md
 ```
 
-`eks-cluster.tf` defines the EKS cluster and worker nodes; `vpc.tf` provisions networking; `variable.tf` declares the trusted API access CIDR; and `nginx-config.yaml` defines the NGINX Deployment and NLB-backed Service. The `pictures/` directory contains deployment evidence.
+## Infrastructure and security design
 
-The repository includes `terraform.tfvars.example` as a template. The actual `terraform.tfvars`, Terraform state, and AWS credentials must remain outside version control.
+### Networking and Kubernetes
 
----
+| Setting | Configuration |
+| --- | --- |
+| VPC CIDR | `10.0.0.0/16` |
+| Private subnets | `10.0.1.0/24`, `10.0.2.0/24`, `10.0.3.0/24` |
+| Public subnets | `10.0.4.0/24`, `10.0.5.0/24`, `10.0.6.0/24` |
+| Node group capacity (min / desired / max) | `1 / 3 / 3` |
+| EKS public API | Enabled; restricted to `my_public_ip_cidr` |
+| EKS cluster creator admin | Disabled |
+| EKS add-ons | CoreDNS, kube-proxy, VPC CNI, EKS Pod Identity Agent |
+| Subnet discovery | Public `kubernetes.io/role/elb`; private `kubernetes.io/role/internal-elb` |
 
-## Deployment Guide
+### Separate Terraform roots
 
-### Prerequisites
+Both roots use the same S3 bucket, with separate state objects:
 
-- AWS account with permissions to manage EKS, EC2/VPC, IAM, and Elastic Load Balancing.
-- Terraform, AWS CLI, `kubectl`, Helm, `eksctl`, and Git installed locally.
-- A trusted public IPv4 address to restrict access to the EKS Kubernetes API.
-- Awareness that EKS, EC2, NAT Gateway, NLB and public IPv4 resources incur AWS charges while provisioned.
+| Root | State key | Responsibility |
+| --- | --- | --- |
+| Repository root | `eks/terraform.tfstate` | VPC, EKS, managed nodes, add-ons |
+| `bootstrap/` | `bootstrap/terraform.tfstate` | IAM service roles, administrator access and controller identity |
 
-### 1. Provision the AWS infrastructure
+The `bootstrap/` root is applied by an authorized local AWS administrator. Cluster-dependent resources are enabled with `enable_eks_access=true` only after the EKS cluster exists. The repository's deployment-role state policy grants access to the main infrastructure state and lockfile, not the bootstrap state.
+
+### Identity and access management
+
+| Identity | Authentication / authorization | Responsibility |
+| --- | --- | --- |
+| `GitHubActionsEKSDeployRole` | GitHub OIDC, `sts:AssumeRoleWithWebIdentity`; trust bound to repository and `eks-lab` environment | Terraform main-root infrastructure operations |
+| `EKSAdminRole` | MFA-required `sts:AssumeRole`; EKS access entry with `AmazonEKSClusterAdminPolicy` | Kubernetes administration |
+| `myapp-eks-cluster-service-role` | Trusted by `eks.amazonaws.com` | EKS control plane |
+| `myapp-eks-node-role` | Trusted by `ec2.amazonaws.com` | Managed worker nodes; ECR image pulls |
+| `myapp-vpc-cni-pod-identity-role` | EKS Pod Identity; `kube-system/aws-node` | VPC CNI networking |
+| `myapp-load-balancer-controller-role` | EKS Pod Identity; `kube-system/aws-load-balancer-controller` | ELB and related networking resources |
+
+The workload trust policies require matching cluster ARN, namespace and ServiceAccount session tags. The controller's version-matched upstream IAM policy is stored in `bootstrap/aws-load-balancer-controller-policy.json` and managed through Terraform. GitHub OIDC and EKS Pod Identity serve different purposes: the former authenticates the CI/CD runner; the latter provides temporary AWS credentials to Kubernetes workloads. The controller does not use IRSA or require a ServiceAccount role annotation.
+
+The deployment role uses explicit permission statements for the project EKS resources, regional networking, service-role passing, state access and required supporting operations. Some networking and discovery actions have broader resource scopes where needed; the role is not a general-purpose IAM administrator. A clean deployment into another account or with a replacement launch template requires reviewing the account-specific policies and trust configuration.
+
+## GitHub Actions CI/CD
+
+The main workflow is [`.github/workflows/terraform-eks.yml`](.github/workflows/terraform-eks.yml).
+
+```mermaid
+flowchart LR
+    Push["Push to main"] --> Validate["Format / init without backend / validate both roots"]
+    Dispatch["Manual dispatch on main"] --> Validate
+    Validate --> Gate{"Manual dispatch?"}
+    Gate -->|"No"| End["CI complete"]
+    Gate -->|"Yes"| Auth["Assume AWS role with OIDC"]
+    Auth --> Plan["Init S3 backend / plan / show saved plan"]
+    Plan --> Choice{"Operation"}
+    Choice -->|"plan"| End
+    Choice -->|"apply"| Confirm{"confirm_apply = APPLY?"}
+    Confirm -->|"Yes"| Apply["Apply exact saved plan"]
+    Confirm -->|"No"| Stop["Refuse apply"]
+```
+
+| Trigger | Behavior |
+| --- | --- |
+| Push to `main` | Run recursive `terraform fmt -check`; initialize both roots with `-backend=false`; validate both configurations. No infrastructure changes. |
+| Manual dispatch: `plan` | Validate both roots, assume the AWS role through OIDC, initialize the main remote backend and generate/show a saved Terraform plan. |
+| Manual dispatch: `apply` | Same as plan, followed by application of the exact saved plan only when `confirm_apply` equals `APPLY`. |
+
+The deployment job runs only on manual dispatch from `main`, uses the `eks-lab` GitHub environment and serializes runs through the `eks-terraform-state` concurrency group without canceling an in-progress deployment. AWS account selection is checked by the credentials action, and the runner's identity is verified using `aws sts get-caller-identity`. State locking adds another layer of coordination for infrastructure changes.
+
+The separate [`test-oidc.yml`](.github/workflows/test-oidc.yml) workflow allows the AWS connection to be tested independently. The main workflow does not apply the bootstrap root or deploy Kubernetes manifests. It does not expose a destroy operation.
+
+## Deployment guide
+
+### Prerequisites and account preparation
+
+- AWS CLI, Terraform, Git, `kubectl` and Helm installed locally.
+- AWS credentials for an administrator authorized to configure IAM, the S3 backend and bootstrap resources. Configure the local MFA role profile `eks-admin` for Kubernetes administration.
+- An existing S3 state bucket, with secure access controls; configure encryption, public access blocking and versioning as appropriate. The bucket itself is not created by these Terraform roots.
+- A GitHub repository with Actions enabled and the `eks-lab` environment configured.
+- A GitHub OIDC provider (`token.actions.githubusercontent.com`) in AWS and the deployment role, with the trust and permission documents under `iam/` configured for the actual AWS account, repository, environment and OIDC subject.
+
+The repository currently contains account-specific backend settings, role ARNs, OIDC subject and an approved EC2 launch-template ARN. Before reproducing this lab in a different account or recreating a launch template, adapt those values and verify the corresponding IAM policies. Do not copy the existing role trust into an unrelated repository. Keep state, plans, credentials and administrator-specific variable values out of Git.
+
+### 1. Clone the repository and prepare bootstrap resources
 
 ```bash
 git clone https://github.com/Johnpaul790/terraform-aws-eks-kubernetes-nginx.git
 cd terraform-aws-eks-kubernetes-nginx
 
-cp terraform.tfvars.example terraform.tfvars
+# Use the authorized local AWS administrator identity.
+terraform -chdir=bootstrap init
+terraform -chdir=bootstrap plan -var='enable_eks_access=false'
+terraform -chdir=bootstrap apply -var='enable_eks_access=false'
+```
+
+Use `false` for a new cluster deployment only. If the cluster already exists with active access entries and associations, retain `true` to avoid removing them inadvertently. Review every plan before applying.
+
+### 2. Provision the main infrastructure through GitHub Actions
+
+Obtain the current public IPv4 address from the administrator's machine:
+
+```bash
 curl -4 https://checkip.amazonaws.com
 ```
 
-In your local `terraform.tfvars`, replace `YOUR_PUBLIC_IP/32` with your current public IPv4 address followed by `/32`. Review the subnet settings, AWS account, and instance size before applying.
+Open **Actions > EKS Terraform CI/CD > Run workflow** on `main`.
+
+| Input | First run | Deployment run |
+| --- | --- | --- |
+| `operation` | `plan` | `apply` |
+| `admin_cidr` | Your public IPv4 followed by `/32` | Same CIDR |
+| `confirm_apply` | Leave empty | `APPLY` |
+
+Review the plan output before requesting an apply. The apply workflow generates its own fresh plan and applies that saved plan. Non-secret networking values are already defined in `eks-vpc-network.auto.tfvars`; the administrator CIDR is supplied at runtime by the workflow.
+
+### 3. Enable cluster administration and controller Pod Identity
+
+After the cluster exists, use the authorized local AWS administrator to enable cluster-dependent bootstrap resources:
 
 ```bash
-terraform init
-terraform fmt -check -recursive
-terraform validate
-terraform plan
-terraform apply
+terraform -chdir=bootstrap plan -var='enable_eks_access=true'
+terraform -chdir=bootstrap apply -var='enable_eks_access=true'
 ```
 
-### 2. Connect to EKS
+The bootstrap root manages the EKS administrator access entry, cluster-wide access policy association, controller IAM policy, dedicated role, policy attachment and Pod Identity association. The controller ServiceAccount will be created during the Helm installation. The existing VPC CNI Pod Identity is configured in the main root's EKS add-on configuration.
+
+### 4. Connect to EKS
+
+Use an AWS identity with `eks:DescribeCluster` to generate kubeconfig. Then use the MFA-enabled `eks-admin` profile for Kubernetes operations (ensure the kubeconfig exec configuration uses that profile, not a different fixed profile).
 
 ```bash
 aws eks update-kubeconfig \
-  --region eu-central-1 \
-  --name myapp-eks-cluster
+  --region eu-central-1 --name myapp-eks-cluster
 
-kubectl get nodes
-kubectl get pods -n kube-system
+AWS_PROFILE=eks-admin kubectl get nodes
+AWS_PROFILE=eks-admin kubectl get pods -n kube-system
 ```
 
-### 3. Configure IAM permissions for the AWS Load Balancer Controller
-
-Download the IAM policy for the controller version used in this project:
-
-```bash
-curl -fsSL -o iam_policy.json \
-  https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/v3.6.2/docs/install/iam_policy.json
-```
-
-Create the account-level policy **once**, if it does not already exist:
-
-```bash
-aws iam create-policy \
-  --policy-name AWSLoadBalancerControllerIAMPolicy \
-  --policy-document file://iam_policy.json
-```
-
-Retrieve the policy ARN and configure the controller ServiceAccount with a dedicated IAM role:
-
-```bash
-POLICY_ARN=$(aws iam list-policies \
-  --scope Local \
-  --query "Policies[?PolicyName=='AWSLoadBalancerControllerIAMPolicy'].Arn | [0]" \
-  --output text)
-
-eksctl create iamserviceaccount \
-  --cluster myapp-eks-cluster \
-  --region eu-central-1 \
-  --namespace kube-system \
-  --name aws-load-balancer-controller \
-  --role-name AmazonEKSLoadBalancerControllerRole \
-  --attach-policy-arn "$POLICY_ARN" \
-  --approve
-```
-
-This IRSA setup grants the controller the necessary AWS permissions through its own Kubernetes identity, rather than embedding AWS access keys in the application.
-
-### 4. Install the controller with Helm
+### 5. Install the AWS Load Balancer Controller
 
 ```bash
 helm repo add eks https://aws.github.io/eks-charts
-helm repo update
+helm repo update eks
 
 VPC_ID=$(aws eks describe-cluster \
-  --region eu-central-1 \
   --name myapp-eks-cluster \
+  --region eu-central-1 \
   --query 'cluster.resourcesVpcConfig.vpcId' \
-  --output text)
-
-helm install aws-load-balancer-controller \
+  --output text) && \
+AWS_PROFILE=eks-admin helm install aws-load-balancer-controller \
   eks/aws-load-balancer-controller \
   --namespace kube-system \
-  --version 3.6.2 \
+  --version 3.7.1 \
   --set clusterName=myapp-eks-cluster \
   --set region=eu-central-1 \
   --set vpcId="$VPC_ID" \
-  --set serviceAccount.create=false \
+  --set serviceAccount.create=true \
   --set serviceAccount.name=aws-load-balancer-controller
 
-kubectl rollout status deployment/aws-load-balancer-controller \
-  -n kube-system --timeout=180s
+AWS_PROFILE=eks-admin kubectl rollout status \
+  deployment/aws-load-balancer-controller \
+  -n kube-system --timeout=300s
 ```
 
-### 5. Deploy NGINX and verify external access
+The ServiceAccount name and namespace match the Pod Identity association created by Terraform. No `eksctl` IRSA creation or manual IAM policy creation is required. Installing the controller before creating the LoadBalancer Service also avoids the initial pending state observed during the lab.
+
+### 6. Deploy NGINX and verify the application
 
 ```bash
-kubectl apply -f nginx-config.yaml
-kubectl rollout status deployment/nginx --timeout=180s
-kubectl get deployment nginx
-kubectl get pods -l app=nginx -o wide
-kubectl get svc nginx
+AWS_PROFILE=eks-admin kubectl apply -f nginx-config.yaml
+AWS_PROFILE=eks-admin kubectl rollout status deployment/nginx --timeout=180s
+AWS_PROFILE=eks-admin kubectl get pods -l app=nginx -o wide
+AWS_PROFILE=eks-admin kubectl get svc nginx -o wide
 ```
 
-After AWS provisions the load balancer, open the NLB DNS hostname using `http://<NLB_DNS_NAME>/`. The demo uses HTTP on port `80`; HTTPS/TLS is not configured.
+| Workload setting | Value |
+| --- | --- |
+| Replicas | `2` |
+| Container image | `nginx:1.30.6` |
+| Readiness and liveness probes | HTTP GET `/` on port `80` |
+| CPU request / limit | `25m` / `200m` |
+| Memory request / limit | `32Mi` / `128Mi` |
+| Service type | `LoadBalancer` |
+| Load balancer class | `service.k8s.aws/nlb` |
+| NLB scheme / target type | `internet-facing` / `ip` |
+| Service selector | `app: nginx` |
 
-To verify the AWS load balancer type and state:
+Once the external DNS hostname is assigned, test the endpoint:
 
 ```bash
-aws elbv2 describe-load-balancers \
+NLB_DNS=$(AWS_PROFILE=eks-admin kubectl get svc nginx \
+  -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+
+curl -i --max-time 20 "http://$NLB_DNS"
+```
+
+To verify target health, locate the TargetGroupBinding generated for NGINX, then use an AWS identity with Elastic Load Balancing read permissions:
+
+```bash
+AWS_PROFILE=eks-admin kubectl get targetgroupbindings
+
+# Replace the value with the generated NGINX TargetGroupBinding name.
+TGB_NAME="REPLACE_WITH_NGINX_TARGETGROUPBINDING_NAME"
+TG_ARN=$(AWS_PROFILE=eks-admin kubectl get targetgroupbinding \
+  "$TGB_NAME" \
+  -o jsonpath='{.spec.targetGroupARN}')
+
+aws elbv2 describe-target-health \
+  --target-group-arn "$TG_ARN" \
   --region eu-central-1 \
-  --query "LoadBalancers[?contains(DNSName, 'k8s-default-nginx')].[LoadBalancerName,Type,Scheme,State.Code]" \
+  --query 'TargetHealthDescriptions[].{IP:Target.Id,Port:Target.Port,Health:TargetHealth.State}' \
   --output table
 ```
 
-Use the AWS EC2 Console under **Target Groups** to confirm that the NLB target group uses the `IP` target type and that both NGINX Pod targets report `Healthy`.
+Set `TGB_NAME` to the actual resource name before executing the health check. The NLB forwards TCP connections directly to healthy Pod IPs rather than using worker nodes as targets.
 
----
+## Deployment verification
 
-## Deployment Verification
-
-The following outcomes were observed during the tested deployment. The evidence documents a successful lab run rather than continuous production availability.
+The current GitHub Actions / Pod Identity implementation was verified on 9–10 December 2026. Results describe the tested lab run, not a permanent public service.
 
 | Verification | Observed result |
-|---|---|
-| EKS worker nodes | **3/3 Ready**, Kubernetes `v1.36.5-eks-577a51e` |
-| Core system components | CoreDNS, VPC CNI, kube-proxy and Pod Identity Agent running |
-| AWS Load Balancer Controller | **2/2 available**; ServiceAccount IAM role annotation confirmed |
-| NGINX Deployment | **2/2 ready**, both Pods `Running`, zero restarts at verification |
-| Pod placement | Two worker nodes across **two Availability Zones** |
-| AWS NLB | Type `network`, scheme `internet-facing`, state `active` |
-| NLB target group | Type `IP`, TCP port `80`, **2/2 targets Healthy** |
-| Public endpoint | NGINX welcome page successfully served over HTTP |
+| --- | --- |
+| Bootstrap controller resources | `4 added, 0 changed, 0 destroyed` |
+| Helm release | Controller `v3.7.1`, revision `1`, deployed; rollout successful |
+| NGINX Pods | `2/2` ready, `Running`, zero restarts; placed on separate worker nodes |
+| NLB | Internet-facing network load balancer, listener TCP `80`, direct IP targets |
+| NLB target health | `2/2 healthy`, both Pod IPs on port `80` |
+| External application | `HTTP/1.1 200 OK`; `Server: nginx/1.30.6` |
+| GitHub Actions push run | #19, commit [`a078db3`](https://github.com/Johnpaul790/terraform-aws-eks-kubernetes-nginx/commit/a078db3), successful validation of both roots; 46 seconds |
+| Final manual GitHub Actions plan | Successful AWS role assumption, state refresh and no changes to the main root; apply skipped |
 
-### Deployment Evidence
+Representative terminal results from this deployment:
 
-**NGINX application: two running replicas on different worker nodes**
-
-![Two running NGINX Pods](pictures/nginx-two-pods.png)
-
-**AWS Network Load Balancer: active, internet-facing and configured across three Availability Zones**
-
-![AWS Network Load Balancer](pictures/aws-network-load-balancer.png)
-
-**NLB target group: both NGINX Pod IPs registered as healthy targets**
-
-![Healthy NGINX IP targets](pictures/nginx-healthy-targets.png)
-
-**Public application: NGINX welcome page reached through the NLB DNS name**
-
-![NGINX welcome page](pictures/nginx-welcome.png)
-
-The load balancer hostname is ephemeral. Screenshots preserve the verified deployment results after infrastructure teardown.
-
----
-
-## Design Decisions and Scope
-
-- **Restricted administration:** The EKS public API endpoint accepts connections only from the trusted administrator CIDR; AWS and Kubernetes authentication/authorization are still required.
-- **Private compute:** Worker nodes and application Pods run inside private subnets; the internet-facing NLB provides the public application entry point.
-- **Direct Pod targets:** NLB IP target mode registers the private IP addresses of the selected NGINX Pods.
-- **Basic workload resilience:** Two replicas, readiness/liveness probes and resource settings improve application behavior. The observed cross-node/AZ Pod distribution is not enforced by an explicit topology spread rule.
-- **Cost-conscious networking:** A single NAT Gateway reduces lab cost but is not a multi-AZ high-availability NAT design.
-- **Non-production scope:** HTTPS/TLS, centralized monitoring, autoscaling and automated delivery are appropriate next steps for a production implementation but are intentionally outside this lab's scope.
-
----
-
-## Infrastructure Cleanup
-
-The project is designed for repeatable deployment and teardown. Delete the Kubernetes-managed NLB before removing the EKS control plane so the controller can clean up AWS load-balancing resources.
-
-**1. Remove the application and its Service:**
-
-```bash
-kubectl delete -f nginx-config.yaml
-kubectl get svc nginx
+```text
+Apply complete! Resources: 4 added, 0 changed, 0 destroyed.
+deployment "aws-load-balancer-controller" successfully rolled out
+HTTP/1.1 200 OK
+Server: nginx/1.30.6
 ```
 
-The Service should eventually return `NotFound`. Confirm that the associated NLB and target group have been deleted in the AWS Console or using `aws elbv2 describe-load-balancers`.
-
-**2. Remove the controller and its IAM ServiceAccount/role:**
-
-```bash
-helm uninstall aws-load-balancer-controller -n kube-system
-
-eksctl delete iamserviceaccount \
-  --cluster myapp-eks-cluster \
-  --region eu-central-1 \
-  --namespace kube-system \
-  --name aws-load-balancer-controller
+```text
+Health    IP           Port
+healthy   10.0.3.112   80
+healthy   10.0.1.233   80
 ```
 
-**3. Destroy the Terraform-managed AWS infrastructure:**
+Final CI/CD plan result:
 
-```bash
-terraform plan -destroy
-terraform destroy
-terraform state list
+```text
+No changes. Your infrastructure matches the configuration.
 ```
 
-Review the destruction plan before approving. Verify that the project-managed EKS cluster, compute instances, NAT Gateway and networking resources have been removed. The controller IAM policy was created outside Terraform and can be retained for future labs or managed separately.
+### Troubleshooting and resolution
 
----
+The NGINX application initially ran successfully inside the cluster while its LoadBalancer Service remained pending. The controller was not installed. The resolution was to provision its dedicated IAM policy and role with Terraform, establish the EKS Pod Identity association, and install the controller using Helm. A temporary webhook error during startup cleared on automatic reconciliation, after which the controller created the NLB and registered both Pod targets. No additional policy expansion was necessary for this controller setup.
+
+Useful diagnostic commands:
+
+```bash
+AWS_PROFILE=eks-admin kubectl describe svc nginx
+AWS_PROFILE=eks-admin kubectl logs -n kube-system \
+  -l app.kubernetes.io/name=aws-load-balancer-controller --since=15m --tail=50
+```
+
+### Earlier deployment screenshots
+
+The existing `pictures/` images below document the earlier IRSA-based version of this lab. They illustrate the NGINX and NLB architecture but are not evidence of the current OIDC/Pod Identity implementation. The current-run verification is recorded separately above.
+
+- [Two running NGINX Pods](pictures/nginx-two-pods.png)
+- [AWS Network Load Balancer](pictures/aws-network-load-balancer.png)
+- [Healthy NGINX IP targets](pictures/nginx-healthy-targets.png)
+- [NGINX welcome page](pictures/nginx-welcome.png)
+
+## Design trade-offs and scope
+
+- **Controlled infrastructure changes:** Git pushes perform validation only; AWS changes require manual workflow dispatch and explicit confirmation. Kubernetes deployment is currently performed separately through Helm and `kubectl`, not by the pipeline.
+- **Identity separation:** OIDC for CI/CD, MFA for administrators and Pod Identity for workloads. The bootstrap root remains a privileged local operation.
+- **Cost-conscious networking:** A single NAT Gateway reduces lab costs but is not a highly available multi-AZ NAT design.
+- **Workload availability:** Two healthy replicas ran on separate nodes; placement across failure domains is not enforced by topology spread or anti-affinity. The node group has size limits but no autoscaler is installed by this configuration.
+- **Development scope:** Public HTTP is used for the demo. TLS, centralized application monitoring, automated application delivery, and stronger production availability controls are outside the current scope.
+
+## Infrastructure cleanup
+
+EKS, EC2, NAT Gateway, NLB and public IPv4 resources incur ongoing AWS charges. Tear down the lab when it is no longer needed. Keep the controller and its permissions available until Kubernetes-managed AWS load-balancing resources have been removed.
+
+### 1. Delete the application and verify NLB cleanup
+
+```bash
+AWS_PROFILE=eks-admin kubectl delete -f nginx-config.yaml
+AWS_PROFILE=eks-admin kubectl get svc nginx
+```
+
+Confirm the NGINX Service is gone and the associated NLB and target group have been deleted. Check the AWS console or use the AWS CLI with an authorized account.
+
+### 2. Remove the controller, then disable cluster-dependent bootstrap resources
+
+```bash
+AWS_PROFILE=eks-admin helm uninstall aws-load-balancer-controller -n kube-system
+
+# Use the authorized local AWS administrator.
+terraform -chdir=bootstrap plan -var='enable_eks_access=false'
+terraform -chdir=bootstrap apply -var='enable_eks_access=false'
+```
+
+This removes the cluster-dependent administrator access and controller association before the cluster is destroyed, while preserving service roles required by the remaining infrastructure. Complete all required Kubernetes operations first.
+
+### 3. Destroy the main infrastructure, then the remaining bootstrap resources
+
+The current GitHub Actions workflow supports only `plan` and `apply`, not `destroy`. Use a suitably authorized local AWS identity and review the destruction plan. Supply the administrator CIDR used in the original deployment when prompted or via a variable.
+
+```bash
+terraform init
+terraform plan -destroy -out=destroy.tfplan
+terraform apply destroy.tfplan
+
+terraform -chdir=bootstrap plan -destroy \
+  -var='enable_eks_access=false' -out=destroy.tfplan
+terraform -chdir=bootstrap apply destroy.tfplan
+```
+
+Verify the project EKS cluster, worker nodes, NLB, target group, NAT Gateway, Elastic IP and VPC resources are removed. Check both Terraform states for remaining managed resources. The pre-existing S3 state bucket, GitHub OIDC provider and deployment role are outside these Terraform roots; retain them for future runs or remove them separately only when no other workflow depends on them. Keep state available until cleanup is verified. Do not commit generated plan files.
 
 ## References
 
 - [Amazon EKS](https://docs.aws.amazon.com/eks/)
+- [EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-identities.html)
 - [AWS Load Balancer Controller](https://kubernetes-sigs.github.io/aws-load-balancer-controller/)
+- [GitHub Actions: configuring OIDC in AWS](https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/configuring-openid-connect-in-amazon-web-services)
+- [Terraform S3 backend](https://developer.hashicorp.com/terraform/language/backend/s3)
 - [Terraform AWS EKS module](https://github.com/terraform-aws-modules/terraform-aws-eks)
 - [Terraform AWS VPC module](https://github.com/terraform-aws-modules/terraform-aws-vpc)
-- [Terraform documentation](https://developer.hashicorp.com/terraform)
 - [Kubernetes Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/)
 - [Kubernetes Services](https://kubernetes.io/docs/concepts/services-networking/service/)

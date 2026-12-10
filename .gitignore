@@ -17,3 +17,6 @@
 
 # AWS Load Balancer Controller IAM policy
 iam_policy.json
+# Terraform plan files
+*.tfplan
+tfplan
